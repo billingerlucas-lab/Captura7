@@ -19,6 +19,14 @@
             android:id="@+id/roiView"
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
+
+        <ImageView
+            android:id="@+id/imgDebug"
+            android:layout_width="220dp"
+            android:layout_height="70dp"
+            android:layout_margin="8dp"
+            android:background="#000000"
+            android:scaleType="fitCenter" />
     </FrameLayout>
 
     <LinearLayout
@@ -58,11 +66,13 @@
             android:layout_height="wrap_content"
             android:max="100" />
 
-        <TextView
+        <CheckBox
+            android:id="@+id/chkLuzAuto"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Exposición (bajala si los números se ven quemados)"
-            android:textColor="#BBBBBB" />
+            android:checked="true"
+            android:text="Luz automática sobre el contador"
+            android:textColor="#FFFFFF" />
 
         <SeekBar
             android:id="@+id/seekExpo"

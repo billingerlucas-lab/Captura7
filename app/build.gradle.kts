@@ -37,6 +37,4 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
-    // Lectura de texto en el teléfono, sin internet
-    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

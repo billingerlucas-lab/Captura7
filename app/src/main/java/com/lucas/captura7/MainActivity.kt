@@ -16,6 +16,8 @@ import android.provider.MediaStore
 import android.util.Size
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -23,6 +25,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -32,9 +35,6 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,29 +46,33 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        const val OBJETIVO = 7.000          // segundos que muestra la máquina
-        const val ANCHO_GUARDADO = 1080     // ancho máximo de las imágenes guardadas en memoria
+        const val OBJETIVO = 7.000   // segundos que muestra la máquina
     }
 
     private lateinit var previewView: PreviewView
     private lateinit var roiView: RoiView
+    private lateinit var imgDebug: ImageView
     private lateinit var txtLectura: TextView
     private lateinit var txtEstado: TextView
     private lateinit var seekZoom: SeekBar
     private lateinit var seekExpo: SeekBar
+    private lateinit var chkLuzAuto: CheckBox
 
     private lateinit var analisis: ExecutorService
-    private val reconocedor = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val tracker = CounterTracker()
     private val buffer = FrameBuffer(capacidad = 20)
 
-    // Estas variables solo se tocan desde el hilo de análisis
-    private var ocrOcupado = false
+    // Solo se tocan desde el hilo de análisis
     private var armado = true
-    private var ultimaLecturaMs = 0L
+    private var cuadrosLeidos = 0
+    private var cuadrosTotales = 0
+    private var inicioConteoMs = SystemClock.elapsedRealtime()
+    private var ultimoAjusteLuzMs = 0L
+    private var indiceExpo = 0
 
     @Volatile private var pedidoRearmar = false
-    private var camara: Camera? = null
+    @Volatile private var luzAuto = true
+    @Volatile private var camara: Camera? = null
 
     private val permiso = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) iniciarCamara() else txtEstado.text = "Sin permiso de cámara la app no puede funcionar."
@@ -81,10 +85,12 @@ class MainActivity : AppCompatActivity() {
 
         previewView = findViewById(R.id.previewView)
         roiView = findViewById(R.id.roiView)
+        imgDebug = findViewById(R.id.imgDebug)
         txtLectura = findViewById(R.id.txtLectura)
         txtEstado = findViewById(R.id.txtEstado)
         seekZoom = findViewById(R.id.seekZoom)
         seekExpo = findViewById(R.id.seekExpo)
+        chkLuzAuto = findViewById(R.id.chkLuzAuto)
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
 
         val prefs = getSharedPreferences("captura7", MODE_PRIVATE)
@@ -95,7 +101,14 @@ class MainActivity : AppCompatActivity() {
         roiView.onRoiChanged = { r ->
             prefs.edit().putFloat("l", r.left).putFloat("t", r.top)
                 .putFloat("r", r.right).putFloat("b", r.bottom).apply()
+            enfocarEnRecuadro()
         }
+
+        chkLuzAuto.setOnCheckedChangeListener { _, marcado ->
+            luzAuto = marcado
+            seekExpo.isEnabled = !marcado
+        }
+        seekExpo.isEnabled = false
 
         findViewById<Button>(R.id.btnArmar).setOnClickListener {
             pedidoRearmar = true
@@ -128,7 +141,7 @@ class MainActivity : AppCompatActivity() {
         }
         val selector = ResolutionSelector.Builder()
             .setResolutionStrategy(
-                ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
             ).build()
         val analizador = ImageAnalysis.Builder()
             .setResolutionSelector(selector)
@@ -146,12 +159,29 @@ class MainActivity : AppCompatActivity() {
         val cam = proveedor.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, grupo)
         camara = cam
         configurarControles(cam)
+        enfocarEnRecuadro()
+    }
+
+    /** Enfoca y mide la luz en el centro del recuadro verde (el contador). */
+    private fun enfocarEnRecuadro() {
+        val cam = camara ?: return
+        if (previewView.width == 0) return
+        val r = roiView.roiFraction
+        val punto = previewView.meteringPointFactory.createPoint(
+            r.centerX() * previewView.width, r.centerY() * previewView.height,
+            0.15f
+        )
+        val accion = FocusMeteringAction.Builder(punto, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .disableAutoCancel()
+            .build()
+        cam.cameraControl.startFocusAndMetering(accion)
     }
 
     private fun configurarControles(cam: Camera) {
         seekZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
                 cam.cameraControl.setLinearZoom(p / 100f)
+                if (fromUser) previewView.postDelayed({ enfocarEnRecuadro() }, 300)
             }
             override fun onStartTrackingTouch(s: SeekBar) {}
             override fun onStopTrackingTouch(s: SeekBar) {}
@@ -159,16 +189,22 @@ class MainActivity : AppCompatActivity() {
         val expo = cam.cameraInfo.exposureState
         if (expo.isExposureCompensationSupported) {
             val rango = expo.exposureCompensationRange
+            indiceExpo = expo.exposureCompensationIndex
             seekExpo.max = rango.upper - rango.lower
-            seekExpo.progress = expo.exposureCompensationIndex - rango.lower
+            seekExpo.progress = indiceExpo - rango.lower
             seekExpo.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
-                    cam.cameraControl.setExposureCompensationIndex(p + rango.lower)
+                    if (fromUser) {
+                        indiceExpo = p + rango.lower
+                        cam.cameraControl.setExposureCompensationIndex(indiceExpo)
+                    }
                 }
                 override fun onStartTrackingTouch(s: SeekBar) {}
                 override fun onStopTrackingTouch(s: SeekBar) {}
             })
         } else {
+            chkLuzAuto.isChecked = false
+            chkLuzAuto.isEnabled = false
             seekExpo.isEnabled = false
         }
     }
@@ -190,62 +226,111 @@ class MainActivity : AppCompatActivity() {
             tracker.limpiar()
         }
 
-        buffer.agregar(tNs, visible)
+        val cuadro = FrameBuffer.Cuadro(tNs, visible)
+        buffer.agregar(cuadro)
+        cuadrosTotales++
 
-        // Leer el número solo si el OCR anterior ya terminó
-        if (!ocrOcupado) {
-            val zona = recortarZona(visible, roiView.roiFraction)
-            if (zona != null) {
-                ocrOcupado = true
-                val preparada = prepararParaOcr(zona)
-                reconocedor.process(InputImage.fromBitmap(preparada, 0))
-                    .addOnCompleteListener(analisis) { tarea ->
-                        ocrOcupado = false
-                        val texto = if (tarea.isSuccessful) tarea.result.text else ""
-                        procesarLectura(tNs, texto)
-                    }
-            }
+        val zona = recortarZona(visible, roiView.roiFraction)
+        if (zona != null) {
+            if (luzAuto) ajustarLuz(zona)
+            val conDebug = cuadrosTotales % 3 == 0
+            val lectura = SevenSegment.leer(zona, conDebug)
+            zona.recycle()
+            lectura.debug?.let { bmp -> runOnUiThread { imgDebug.setImageBitmap(bmp) } }
+            cuadro.valor = lectura.valor
+            procesarLectura(tNs, lectura)
         }
-
         revisarCaptura()
     }
 
-    private fun procesarLectura(tNs: Long, texto: String) {
-        val valor = interpretar(texto)
-        if (valor == null) {
-            mostrar(null, "Leído: \"${texto.replace('\n', ' ')}\"")
-            return
+    /**
+     * Luz automática: mira el brillo de los segmentos encendidos dentro del recuadro.
+     * Si están quemados (blancos) baja la exposición; si están apagados la sube.
+     */
+    private fun ajustarLuz(zona: Bitmap) {
+        val ahora = SystemClock.elapsedRealtime()
+        if (ahora - ultimoAjusteLuzMs < 350) return
+        val cam = camara ?: return
+        val estado = cam.cameraInfo.exposureState
+        if (!estado.isExposureCompensationSupported) return
+        val w = zona.width; val h = zona.height
+        val px = IntArray(w * h)
+        zona.getPixels(px, 0, w, 0, 0, w, h)
+        val hist = IntArray(256)
+        for (c in px) hist[(Color.red(c) * 30 + Color.green(c) * 59 + Color.blue(c) * 11) / 100]++
+        // brillo del 2% más claro (los segmentos encendidos)
+        var acumulado = 0; var p98 = 255
+        for (v in 255 downTo 0) {
+            acumulado += hist[v]
+            if (acumulado >= px.size * 0.02) { p98 = v; break }
         }
-        ultimaLecturaMs = SystemClock.elapsedRealtime()
-        val volvioACero = tracker.agregar(tNs, valor)
-        if (volvioACero) armado = true
-        val vel = if (tracker.valido()) " · velocidad %.3f".format(Locale.US, tracker.velocidad) else ""
-        mostrar(valor, if (armado) "Armado$vel" else "Captura hecha. Esperando que vuelva a cero$vel")
-        revisarCaptura()
+        val rango = estado.exposureCompensationRange
+        val nuevo = when {
+            p98 >= 250 -> indiceExpo - 1   // quemado
+            p98 < 150 -> indiceExpo + 1    // muy oscuro
+            else -> indiceExpo
+        }.coerceIn(rango.lower, rango.upper)
+        if (nuevo != indiceExpo) {
+            indiceExpo = nuevo
+            ultimoAjusteLuzMs = ahora
+            cam.cameraControl.setExposureCompensationIndex(nuevo)
+            runOnUiThread { seekExpo.progress = nuevo - rango.lower }
+        }
     }
 
-    /** Si ya pasamos el instante del 7.000, guarda la imagen más cercana. */
+    private fun procesarLectura(tNs: Long, lectura: SevenSegment.Lectura) {
+        val valor = lectura.valor
+        if (valor != null) {
+            cuadrosLeidos++
+            val volvioACero = tracker.agregar(tNs, valor)
+            if (volvioACero) armado = true
+        }
+        val ahora = SystemClock.elapsedRealtime()
+        if (ahora - inicioConteoMs >= 500 || valor != null && cuadrosTotales % 2 == 0) {
+            val segs = (ahora - inicioConteoMs) / 1000.0
+            val lecturasPorSeg = if (segs > 0) cuadrosLeidos / segs else 0.0
+            val cuadrosPorSeg = if (segs > 0) cuadrosTotales / segs else 0.0
+            if (segs >= 2) { inicioConteoMs = ahora; cuadrosLeidos = 0; cuadrosTotales = 0 }
+            val digs = lectura.digitos.joinToString("") { it?.toString() ?: "?" }
+            val vel = if (tracker.valido()) " · velocidad %.3f".format(Locale.US, tracker.velocidad) else ""
+            val estado = (if (armado) "Armado" else "Captura hecha, esperando que vuelva a cero") +
+                "\nVe: $digs · lee %.0f de %.0f imágenes por segundo%s".format(Locale.US, lecturasPorSeg, cuadrosPorSeg, vel)
+            mostrar(valor, estado)
+        }
+    }
+
+    /** Guarda la imagen más cercana al 7.000 en cuanto la cuenta lo pasa. */
     private fun revisarCaptura() {
         if (!armado) return
-        val instante = tracker.instantePara(OBJETIVO) ?: return
-        val ultimo = buffer.ultimoInstante ?: return
-        if (ultimo < instante) return
-
-        val cuadro = buffer.masCercano(instante) ?: return
-        val errorMs = (cuadro.tNs - instante) / 1e6
-        if (abs(errorMs) > 120) return   // no hay imagen cerca del 7.000 (se perdió)
+        val instante = tracker.instantePara(OBJETIVO)
+        val cuadro: FrameBuffer.Cuadro
+        val errorMs: Double
+        val valorEstimado: Double
+        if (instante != null) {
+            val ultimo = buffer.ultimoInstante ?: return
+            if (ultimo < instante) return
+            cuadro = buffer.masCercano(instante) ?: return
+            errorMs = (cuadro.tNs - instante) / 1e6
+            if (abs(errorMs) > 120) return
+            valorEstimado = tracker.valorEn(cuadro.tNs)
+        } else {
+            // Sin recta todavía: si ya se leyó un valor pasado el 7, usar el cuadro leído más cercano
+            val ultimoValor = tracker.ultimoValor ?: return
+            if (ultimoValor < OBJETIVO) return
+            cuadro = buffer.masCercanoAlValor(OBJETIVO) ?: return
+            valorEstimado = cuadro.valor ?: return
+            if (abs(valorEstimado - OBJETIVO) > 0.12) return
+            errorMs = (valorEstimado - OBJETIVO) * 1000
+        }
 
         armado = false
-        val valorEstimado = tracker.valorEn(cuadro.tNs)
         val copia = cuadro.bitmap.copy(Bitmap.Config.ARGB_8888, true)
         val nombre = guardar(copia, valorEstimado, errorMs)
         copia.recycle()
         runOnUiThread {
             val signo = if (errorMs >= 0) "+" else ""
-            txtEstado.text = "Captura guardada: %.3f (%s%d ms del 7.000)\n%s".format(
-                Locale.US, valorEstimado, signo, errorMs.roundToInt(), nombre ?: "No se pudo guardar"
-            )
-            Toast.makeText(this, "Captura guardada", Toast.LENGTH_SHORT).show()
+            txtLectura.text = "Captura: %.3f (%s%d ms)".format(Locale.US, valorEstimado, signo, errorMs.roundToInt())
+            Toast.makeText(this, if (nombre != null) "Captura guardada en $nombre" else "No se pudo guardar", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -254,23 +339,15 @@ class MainActivity : AppCompatActivity() {
     private fun enderezarYRecortar(crudo: Bitmap, rotacion: Int, recorte: Rect): Bitmap {
         val m = Matrix().apply { postRotate(rotacion.toFloat()) }
         val girado = if (rotacion != 0) Bitmap.createBitmap(crudo, 0, 0, crudo.width, crudo.height, m, true) else crudo
-        // Pasar el recorte (zona visible en pantalla) al sistema de la imagen girada
         val limites = RectF(0f, 0f, crudo.width.toFloat(), crudo.height.toFloat()).also { m.mapRect(it) }
         val r = RectF(recorte).also { m.mapRect(it); it.offset(-limites.left, -limites.top) }
         val l = r.left.toInt().coerceIn(0, girado.width - 1)
         val t = r.top.toInt().coerceIn(0, girado.height - 1)
         val w = r.width().toInt().coerceIn(1, girado.width - l)
         val h = r.height().toInt().coerceIn(1, girado.height - t)
-        var visible = if (l == 0 && t == 0 && w == girado.width && h == girado.height) girado
+        val visible = if (l == 0 && t == 0 && w == girado.width && h == girado.height) girado
         else Bitmap.createBitmap(girado, l, t, w, h)
         if (visible !== girado && girado !== crudo) girado.recycle()
-        if (visible.width > ANCHO_GUARDADO) {
-            val chico = Bitmap.createScaledBitmap(
-                visible, ANCHO_GUARDADO, visible.height * ANCHO_GUARDADO / visible.width, true
-            )
-            if (visible !== crudo) visible.recycle()
-            visible = chico
-        }
         return visible
     }
 
@@ -279,58 +356,8 @@ class MainActivity : AppCompatActivity() {
         val t = (f.top * img.height).toInt().coerceIn(0, img.height - 1)
         val r = (f.right * img.width).toInt().coerceIn(l + 1, img.width)
         val b = (f.bottom * img.height).toInt().coerceIn(t + 1, img.height)
-        if (r - l < 20 || b - t < 8) return null
+        if (r - l < 30 || b - t < 10) return null
         return Bitmap.createBitmap(img, l, t, r - l, b - t)
-    }
-
-    /**
-     * Los números de la máquina son LEDs rojos. Se convierten en negro sobre blanco:
-     * se busca el rojo más fuerte de la zona y se marca como número todo lo que pase la mitad.
-     */
-    private fun prepararParaOcr(zona: Bitmap): Bitmap {
-        val escala = if (zona.width < 600) 600f / zona.width else 1f
-        val base = if (escala > 1f) Bitmap.createScaledBitmap(
-            zona, (zona.width * escala).toInt(), (zona.height * escala).toInt(), true
-        ) else zona
-        val w = base.width; val h = base.height
-        val px = IntArray(w * h)
-        base.getPixels(px, 0, w, 0, 0, w, h)
-        var maxRojo = 1
-        for (c in px) {
-            val rojo = Color.red(c) - (Color.green(c) + Color.blue(c)) / 4
-            if (rojo > maxRojo) maxRojo = rojo
-        }
-        val umbral = (maxRojo * 0.55).toInt()
-        for (i in px.indices) {
-            val c = px[i]
-            val rojo = Color.red(c) - (Color.green(c) + Color.blue(c)) / 4
-            px[i] = if (rojo >= umbral) Color.BLACK else Color.WHITE
-        }
-        // Margen blanco alrededor: ayuda al reconocedor
-        val margen = h / 3
-        val salida = Bitmap.createBitmap(w + margen * 2, h + margen * 2, Bitmap.Config.ARGB_8888)
-        salida.eraseColor(Color.WHITE)
-        salida.setPixels(px, 0, w, margen, margen, w, h)
-        return salida
-    }
-
-    /** Convierte el texto leído en un valor: "007.000" -> 7.0 */
-    private fun interpretar(texto: String): Double? {
-        val limpio = texto.map {
-            when (it) {
-                'O', 'o', 'D', 'Q' -> '0'
-                'I', 'l', '|', 'i' -> '1'
-                'Z', 'z' -> '2'
-                'S', 's' -> '5'
-                'G', 'b' -> '6'
-                'B' -> '8'
-                'g', 'q' -> '9'
-                else -> it
-            }
-        }.filter { it.isDigit() }.joinToString("")
-        if (limpio.length !in 4..6) return null
-        val valor = limpio.toLong() / 1000.0
-        return if (valor in 0.0..99.999) valor else null
     }
 
     private fun guardar(img: Bitmap, valor: Double, errorMs: Double): String? {
@@ -354,7 +381,7 @@ class MainActivity : AppCompatActivity() {
         return try {
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, datos) ?: return null
             contentResolver.openOutputStream(uri)?.use { salida.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            "Pictures/Captura7/$nombre"
+            "Pictures/Captura7"
         } catch (e: Exception) {
             null
         } finally {
@@ -364,8 +391,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun mostrar(valor: Double?, estado: String) {
         runOnUiThread {
-            if (valor != null) txtLectura.text = "Lectura: %07.3f".format(Locale.US, valor)
-            if (!txtEstado.text.startsWith("Captura guardada") || armado) txtEstado.text = estado
+            if (valor != null && armado) txtLectura.text = "Lectura: %07.3f".format(Locale.US, valor)
+            txtEstado.text = estado
         }
     }
 
@@ -373,6 +400,5 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         analisis.execute { buffer.limpiar() }
         analisis.shutdown()
-        reconocedor.close()
     }
 }
