@@ -151,6 +151,5 @@
             android:layout_marginTop="6dp"
             android:text="Armar captura" />
     </LinearLayout>
-</LinearLayout>
     </ScrollView>
 </LinearLayout>
