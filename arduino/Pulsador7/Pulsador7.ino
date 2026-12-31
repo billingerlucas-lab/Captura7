@@ -6,6 +6,8 @@
 //   T      -> presionar ahora (prueba)
 //   C      -> cancelar una presión programada
 //
+#include <Servo.h>
+
 // ===================== CONFIGURACIÓN =====================
 // Solo cambiá estos valores según el motor que uses. Podés dejar las dos opciones
 // activas a la vez.
