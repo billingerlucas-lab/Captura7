@@ -5,7 +5,7 @@ package com.lucas.captura7
  * y ajusta una recta para saber a qué velocidad sube la cuenta.
  * Con eso calcula en qué instante exacto el contador marca el objetivo (7.000).
  */
-class CounterTracker(private val maxPuntos: Int = 45) {
+class CounterTracker(private val maxPuntos: Int = 200) {
 
     private val tiempos = ArrayDeque<Long>()   // nanosegundos de la cámara
     private val valores = ArrayDeque<Double>()
@@ -16,6 +16,9 @@ class CounterTracker(private val maxPuntos: Int = 45) {
 
     val cantidad: Int get() = valores.size
     val ultimoValor: Double? get() = valores.lastOrNull()
+
+    /** Cuánto subió la cuenta entre la primera y la última lectura guardada. */
+    val recorrido: Double get() = if (valores.size < 2) 0.0 else valores.last() - valores.first()
 
     /** Velocidad de la cuenta (debería ser cercana a 1.0). */
     val velocidad: Double get() = pendiente

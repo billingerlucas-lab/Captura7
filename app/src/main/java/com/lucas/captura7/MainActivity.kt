@@ -57,6 +57,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekZoom: SeekBar
     private lateinit var seekExpo: SeekBar
     private lateinit var chkLuzAuto: CheckBox
+    private lateinit var seekRetraso: SeekBar
+    private lateinit var txtRetraso: TextView
 
     private lateinit var analisis: ExecutorService
     private val tracker = CounterTracker()
@@ -69,10 +71,17 @@ class MainActivity : AppCompatActivity() {
     private var inicioConteoMs = SystemClock.elapsedRealtime()
     private var ultimoAjusteLuzMs = 0L
     private var indiceExpo = 0
+    // Reloj propio: cuando se sincroniza, la app deja de depender de lo que ve
+    private var sincronizado = false
+    private var bloqueado = false       // a partir de 6.3 ya no se corrige con lo que ve
+    private var instante7 = 0L          // ns de la cámara en que el reloj marca 7.000
+    private var velocidadBloqueada = 1.0
+    private var origenBloqueado = 0L    // ns en que el reloj marca 0.000
 
     @Volatile private var pedidoRearmar = false
     @Volatile private var luzAuto = true
     @Volatile private var camara: Camera? = null
+    @Volatile private var retrasoMs = 0
 
     private val permiso = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) iniciarCamara() else txtEstado.text = "Sin permiso de cámara la app no puede funcionar."
@@ -91,6 +100,8 @@ class MainActivity : AppCompatActivity() {
         seekZoom = findViewById(R.id.seekZoom)
         seekExpo = findViewById(R.id.seekExpo)
         chkLuzAuto = findViewById(R.id.chkLuzAuto)
+        seekRetraso = findViewById(R.id.seekRetraso)
+        txtRetraso = findViewById(R.id.txtRetraso)
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
 
         val prefs = getSharedPreferences("captura7", MODE_PRIVATE)
@@ -103,6 +114,20 @@ class MainActivity : AppCompatActivity() {
                 .putFloat("r", r.right).putFloat("b", r.bottom).apply()
             enfocarEnRecuadro()
         }
+
+        retrasoMs = prefs.getInt("retraso", 0)
+        seekRetraso.max = 300
+        seekRetraso.progress = retrasoMs + 150
+        txtRetraso.text = textoRetraso(retrasoMs)
+        seekRetraso.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                retrasoMs = p - 150
+                txtRetraso.text = textoRetraso(retrasoMs)
+                prefs.edit().putInt("retraso", retrasoMs).apply()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {}
+        })
 
         chkLuzAuto.setOnCheckedChangeListener { _, marcado ->
             luzAuto = marcado
@@ -222,8 +247,7 @@ class MainActivity : AppCompatActivity() {
 
         if (pedidoRearmar) {
             pedidoRearmar = false
-            armado = true
-            tracker.limpiar()
+            reiniciar()
         }
 
         val cuadro = FrameBuffer.Cuadro(tNs, visible)
@@ -278,50 +302,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun reiniciar() {
+        armado = true
+        sincronizado = false
+        bloqueado = false
+        tracker.limpiar()
+    }
+
     private fun procesarLectura(tNs: Long, lectura: SevenSegment.Lectura) {
         val valor = lectura.valor
         if (valor != null) {
             cuadrosLeidos++
-            val volvioACero = tracker.agregar(tNs, valor)
-            if (volvioACero) armado = true
+            if (bloqueado) {
+                // Ya no hace falta leer: solo se mira si la máquina volvió a cero
+                val esperado = (tNs - origenBloqueado) / 1e9 * velocidadBloqueada
+                if (valor < 1.0 && esperado > 1.5) reiniciar()
+            } else {
+                val volvioACero = tracker.agregar(tNs, valor)
+                if (volvioACero) reiniciar().also { tracker.agregar(tNs, valor) }
+                intentarSincronizar(tNs)
+            }
         }
+        // Si pasó mucho del 7.000 y la máquina no volvió a cero, se suelta el reloj
+        if (sincronizado && tNs - instante7 > 4_000_000_000L) reiniciar()
+
         val ahora = SystemClock.elapsedRealtime()
-        if (ahora - inicioConteoMs >= 500 || valor != null && cuadrosTotales % 2 == 0) {
+        if (ahora - inicioConteoMs >= 500 || cuadrosTotales % 2 == 0) {
             val segs = (ahora - inicioConteoMs) / 1000.0
             val lecturasPorSeg = if (segs > 0) cuadrosLeidos / segs else 0.0
-            val cuadrosPorSeg = if (segs > 0) cuadrosTotales / segs else 0.0
             if (segs >= 2) { inicioConteoMs = ahora; cuadrosLeidos = 0; cuadrosTotales = 0 }
             val digs = lectura.digitos.joinToString("") { it?.toString() ?: "?" }
-            val vel = if (tracker.valido()) " · velocidad %.3f".format(Locale.US, tracker.velocidad) else ""
-            val estado = (if (armado) "Armado" else "Captura hecha, esperando que vuelva a cero") +
-                "\nVe: $digs · lee %.0f de %.0f imágenes por segundo%s".format(Locale.US, lecturasPorSeg, cuadrosPorSeg, vel)
-            mostrar(valor, estado)
+            val estado = when {
+                bloqueado && armado -> "Reloj fijo · faltan %.2f s para el 7.000".format(
+                    Locale.US, maxOf(0.0, (instante7 - tNs) / 1e9))
+                sincronizado && armado -> "Reloj sincronizado, ajustándose · faltan %.2f s".format(
+                    Locale.US, maxOf(0.0, (instante7 - tNs) / 1e9))
+                !armado -> "Captura hecha · esperando que la máquina vuelva a cero"
+                tracker.cantidad > 0 -> "Sincronizando… (%d lecturas)".format(Locale.US, tracker.cantidad)
+                else -> "Esperando que arranque la cuenta"
+            } + "\nVe: $digs · lee %.0f imágenes por segundo".format(Locale.US, lecturasPorSeg)
+            val reloj = if (sincronizado) (tNs - origenBloqueado) / 1e9 * velocidadBloqueada else valor
+            mostrar(reloj, estado)
         }
     }
 
-    /** Guarda la imagen más cercana al 7.000 en cuanto la cuenta lo pasa. */
+    /**
+     * Con suficientes lecturas claras (al menos medio segundo de cuenta y 10 lecturas)
+     * se fija la recta y desde ahí la app usa su propio reloj.
+     */
+    private fun intentarSincronizar(tNs: Long) {
+        if (!tracker.valido() || tracker.cantidad < 10 || tracker.recorrido < 0.5) return
+        val t7 = tracker.instantePara(OBJETIVO) ?: return
+        if (t7 < tNs && !sincronizado) return   // ya pasó: se sincronizó tarde
+        velocidadBloqueada = tracker.velocidad
+        origenBloqueado = tracker.instantePara(0.0) ?: return
+        instante7 = t7
+        sincronizado = true
+        // Se sigue corrigiendo el reloj mientras la cuenta avanza; a partir de 6.3
+        // queda fijo y la captura sale solo por el reloj.
+        if ((tNs - origenBloqueado) / 1e9 * velocidadBloqueada >= 6.3) bloqueado = true
+    }
+
+    /** Guarda la imagen cuyo instante está más cerca del 7.000 que marca el reloj propio. */
     private fun revisarCaptura() {
-        if (!armado) return
-        val instante = tracker.instantePara(OBJETIVO)
-        val cuadro: FrameBuffer.Cuadro
-        val errorMs: Double
-        val valorEstimado: Double
-        if (instante != null) {
-            val ultimo = buffer.ultimoInstante ?: return
-            if (ultimo < instante) return
-            cuadro = buffer.masCercano(instante) ?: return
-            errorMs = (cuadro.tNs - instante) / 1e6
-            if (abs(errorMs) > 120) return
-            valorEstimado = tracker.valorEn(cuadro.tNs)
-        } else {
-            // Sin recta todavía: si ya se leyó un valor pasado el 7, usar el cuadro leído más cercano
-            val ultimoValor = tracker.ultimoValor ?: return
-            if (ultimoValor < OBJETIVO) return
-            cuadro = buffer.masCercanoAlValor(OBJETIVO) ?: return
-            valorEstimado = cuadro.valor ?: return
-            if (abs(valorEstimado - OBJETIVO) > 0.12) return
-            errorMs = (valorEstimado - OBJETIVO) * 1000
-        }
+        if (!armado || !sincronizado) return
+        val objetivo = instante7 + retrasoMs * 1_000_000L
+        val ultimo = buffer.ultimoInstante ?: return
+        if (ultimo < objetivo) return
+        val cuadro = buffer.masCercano(objetivo) ?: return
+        val errorMs = (cuadro.tNs - objetivo) / 1e6
+        val valorEstimado = (cuadro.tNs - origenBloqueado) / 1e9 * velocidadBloqueada - retrasoMs / 1000.0 * velocidadBloqueada
 
         armado = false
         val copia = cuadro.bitmap.copy(Bitmap.Config.ARGB_8888, true)
@@ -333,6 +383,8 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, if (nombre != null) "Captura guardada en $nombre" else "No se pudo guardar", Toast.LENGTH_SHORT).show()
         }
     }
+
+    private fun textoRetraso(ms: Int) = "Ajuste de retraso: %+d ms (calibralo con el simulador)".format(Locale.US, ms)
 
     // ---------- Utilidades de imagen ----------
 
@@ -391,7 +443,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun mostrar(valor: Double?, estado: String) {
         runOnUiThread {
-            if (valor != null && armado) txtLectura.text = "Lectura: %07.3f".format(Locale.US, valor)
+            if (valor != null && armado) txtLectura.text = "Reloj: %07.3f".format(Locale.US, valor)
             txtEstado.text = estado
         }
     }
