@@ -91,6 +91,53 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content" />
 
+        <TextView
+            android:id="@+id/txtAnticipo"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Anticipo del motor: 100 ms"
+            android:textColor="#BBBBBB" />
+
+        <SeekBar
+            android:id="@+id/seekAnticipo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <CheckBox
+            android:id="@+id/chkArduino"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Presionar con el Arduino"
+            android:textColor="#FFFFFF" />
+
+        <TextView
+            android:id="@+id/txtArduino"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Arduino sin conectar"
+            android:textColor="#80D8FF" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnConectar"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Conectar Arduino" />
+
+            <Button
+                android:id="@+id/btnProbar"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Probar motor" />
+        </LinearLayout>
+
         <Button
             android:id="@+id/btnArmar"
             android:layout_width="match_parent"

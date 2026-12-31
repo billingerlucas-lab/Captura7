@@ -37,4 +37,6 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
+    // Comunicación USB con el Arduino (CDC del Uno original y CH340 de los clones)
+    implementation("com.github.mik3y:usb-serial-for-android:3.7.0")
 }

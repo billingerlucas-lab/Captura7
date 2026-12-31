@@ -58,6 +58,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekExpo: SeekBar
     private lateinit var chkLuzAuto: CheckBox
     private lateinit var seekRetraso: SeekBar
+    private lateinit var seekAnticipo: SeekBar
+    private lateinit var txtAnticipo: TextView
+    private lateinit var txtArduino: TextView
+    private lateinit var arduino: ArduinoLink
     private lateinit var txtRetraso: TextView
 
     private lateinit var analisis: ExecutorService
@@ -82,6 +86,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var luzAuto = true
     @Volatile private var camara: Camera? = null
     @Volatile private var retrasoMs = 0
+    @Volatile private var anticipoMs = 100
+    @Volatile private var usarArduino = true
+    private var ordenEnviada = false   // solo hilo de análisis
 
     private val permiso = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) iniciarCamara() else txtEstado.text = "Sin permiso de cámara la app no puede funcionar."
@@ -102,6 +109,16 @@ class MainActivity : AppCompatActivity() {
         chkLuzAuto = findViewById(R.id.chkLuzAuto)
         seekRetraso = findViewById(R.id.seekRetraso)
         txtRetraso = findViewById(R.id.txtRetraso)
+        seekAnticipo = findViewById(R.id.seekAnticipo)
+        txtAnticipo = findViewById(R.id.txtAnticipo)
+        txtArduino = findViewById(R.id.txtArduino)
+
+        arduino = ArduinoLink(this) { texto -> runOnUiThread { txtArduino.text = texto } }
+        findViewById<Button>(R.id.btnConectar).setOnClickListener { arduino.conectar() }
+        findViewById<Button>(R.id.btnProbar).setOnClickListener {
+            if (arduino.conectado) arduino.enviar("T") else txtArduino.text = "Primero conectá el Arduino"
+        }
+        findViewById<CheckBox>(R.id.chkArduino).setOnCheckedChangeListener { _, marcado -> usarArduino = marcado }
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
 
         val prefs = getSharedPreferences("captura7", MODE_PRIVATE)
@@ -124,6 +141,20 @@ class MainActivity : AppCompatActivity() {
                 retrasoMs = p - 150
                 txtRetraso.text = textoRetraso(retrasoMs)
                 prefs.edit().putInt("retraso", retrasoMs).apply()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {}
+        })
+
+        anticipoMs = prefs.getInt("anticipo", 100)
+        seekAnticipo.max = 400
+        seekAnticipo.progress = anticipoMs
+        txtAnticipo.text = textoAnticipo(anticipoMs)
+        seekAnticipo.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                anticipoMs = p
+                txtAnticipo.text = textoAnticipo(p)
+                prefs.edit().putInt("anticipo", p).apply()
             }
             override fun onStartTrackingTouch(sb: SeekBar) {}
             override fun onStopTrackingTouch(sb: SeekBar) {}
@@ -247,6 +278,7 @@ class MainActivity : AppCompatActivity() {
 
         if (pedidoRearmar) {
             pedidoRearmar = false
+            if (ordenEnviada && arduino.conectado) arduino.enviar("C")
             reiniciar()
         }
 
@@ -264,7 +296,36 @@ class MainActivity : AppCompatActivity() {
             cuadro.valor = lectura.valor
             procesarLectura(tNs, lectura)
         }
+        programarPresion(tNs)
         revisarCaptura()
+    }
+
+    /**
+     * Manda al Arduino la orden de presionar dentro de X ms. Se manda cuando el reloj
+     * ya quedó fijo (desde 6.3), así el Arduino cuenta los últimos milisegundos con su
+     * propio reloj y no importa la demora del teléfono.
+     */
+    private fun programarPresion(tNs: Long) {
+        if (!usarArduino || ordenEnviada || !sincronizado || !armado || !arduino.conectado) return
+        val ahora = ahoraEnRelojDeCamara(tNs) ?: return
+        val objetivo = instante7 + retrasoMs * 1_000_000L - anticipoMs * 1_000_000L
+        val faltaMs = (objetivo - ahora) / 1_000_000L
+        if (!bloqueado && faltaMs > 600) return
+        ordenEnviada = true
+        if (faltaMs < 0) {
+            runOnUiThread { txtArduino.text = "Llegué tarde para presionar (%d ms)".format(Locale.US, faltaMs) }
+            return
+        }
+        arduino.enviar("P$faltaMs")
+    }
+
+    /** La hora actual en el mismo reloj que usan las imágenes de la cámara. */
+    private fun ahoraEnRelojDeCamara(tsCuadro: Long): Long? {
+        val r = SystemClock.elapsedRealtimeNanos()
+        if (r - tsCuadro in 0..2_000_000_000L) return r
+        val u = System.nanoTime()
+        if (u - tsCuadro in 0..2_000_000_000L) return u
+        return null
     }
 
     /**
@@ -306,6 +367,7 @@ class MainActivity : AppCompatActivity() {
         armado = true
         sincronizado = false
         bloqueado = false
+        ordenEnviada = false
         tracker.limpiar()
     }
 
@@ -384,6 +446,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun textoAnticipo(ms: Int) = "Anticipo del motor: %d ms (lo que tarda en llegar al botón)".format(Locale.US, ms)
+
     private fun textoRetraso(ms: Int) = "Ajuste de retraso: %+d ms (calibralo con el simulador)".format(Locale.US, ms)
 
     // ---------- Utilidades de imagen ----------
@@ -452,5 +516,6 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         analisis.execute { buffer.limpiar() }
         analisis.shutdown()
+        arduino.cerrar()
     }
 }
