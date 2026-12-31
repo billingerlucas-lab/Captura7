@@ -6,20 +6,29 @@
 //   T      -> presionar ahora (prueba)
 //   C      -> cancelar una presión programada
 //
-// Conexiones (cambiá los números si usás otros pines):
-//   Servo (por ejemplo SG90): señal al pin 9, rojo a 5V, marrón/negro a GND.
-//   Solenoide o motor con relé/transistor: entrada al pin 7 (se pone en HIGH mientras presiona).
-//   El LED de la placa (pin 13) se prende en cada presión.
-
-#include <Servo.h>
-
+// ===================== CONFIGURACIÓN =====================
+// Solo cambiá estos valores según el motor que uses. Podés dejar las dos opciones
+// activas a la vez.
+//
+// Opción 1: servo (SG90, MG90S, MG996R...). Señal al pin, rojo a 5V, marrón/negro a GND.
+//           Para servos grandes usá una fuente de 5V aparte (con GND común al Arduino).
+const bool USAR_SERVO = true;
 const int PIN_SERVO = 9;
-const int PIN_SALIDA = 7;
-const int PIN_LED = 13;
-
 const int ANGULO_REPOSO = 0;      // posición del brazo sin apretar
-const int ANGULO_PRESION = 35;    // posición del brazo apretando el botón (ajustalo)
+const int ANGULO_PRESION = 35;    // posición del brazo apretando el botón
+
+// Opción 2: cualquier otro motor que se prenda y se apague: solenoide, motor de
+//           continua, vibrador... SIEMPRE a través de un relé, un módulo driver
+//           (L298N, L9110) o un transistor/MOSFET. Nunca directo al pin.
+const bool USAR_SALIDA = true;
+const int PIN_SALIDA = 7;
+const bool SALIDA_ACTIVA_EN_ALTO = true;  // poné false si tu módulo de relé se activa con LOW
+
+// Cuánto tiempo se mantiene apretado el botón
 const unsigned long DURACION_PRESION_MS = 150;
+
+const int PIN_LED = 13;  // LED de la placa: se prende en cada presión
+// =========================================================
 
 Servo servo;
 String linea;
@@ -30,18 +39,22 @@ unsigned long soltarMillis = 0;
 
 void setup() {
   Serial.begin(115200);
-  servo.attach(PIN_SERVO);
-  servo.write(ANGULO_REPOSO);
-  pinMode(PIN_SALIDA, OUTPUT);
+  if (USAR_SERVO) {
+    servo.attach(PIN_SERVO);
+    servo.write(ANGULO_REPOSO);
+  }
+  if (USAR_SALIDA) {
+    pinMode(PIN_SALIDA, OUTPUT);
+    digitalWrite(PIN_SALIDA, SALIDA_ACTIVA_EN_ALTO ? LOW : HIGH);
+  }
   pinMode(PIN_LED, OUTPUT);
-  digitalWrite(PIN_SALIDA, LOW);
   digitalWrite(PIN_LED, LOW);
   Serial.println("LISTO");
 }
 
 void presionar() {
-  servo.write(ANGULO_PRESION);
-  digitalWrite(PIN_SALIDA, HIGH);
+  if (USAR_SERVO) servo.write(ANGULO_PRESION);
+  if (USAR_SALIDA) digitalWrite(PIN_SALIDA, SALIDA_ACTIVA_EN_ALTO ? HIGH : LOW);
   digitalWrite(PIN_LED, HIGH);
   presionando = true;
   soltarMillis = millis() + DURACION_PRESION_MS;
@@ -49,8 +62,8 @@ void presionar() {
 }
 
 void soltar() {
-  servo.write(ANGULO_REPOSO);
-  digitalWrite(PIN_SALIDA, LOW);
+  if (USAR_SERVO) servo.write(ANGULO_REPOSO);
+  if (USAR_SALIDA) digitalWrite(PIN_SALIDA, SALIDA_ACTIVA_EN_ALTO ? LOW : HIGH);
   digitalWrite(PIN_LED, LOW);
   presionando = false;
 }
